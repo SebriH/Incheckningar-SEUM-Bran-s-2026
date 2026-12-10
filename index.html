@@ -72,6 +72,13 @@ button:focus-visible,input:focus-visible,a:focus-visible,label.btn:focus-within{
 .cam .ctl{position:absolute;right:10px;bottom:10px;display:flex;gap:8px}
 .cam .ctl button{min-height:48px;padding:0 14px;border-radius:24px;border:0;background:rgba(5,8,12,.82);color:#fff;font-size:15px;font-weight:700;cursor:pointer}
 .cam .ctl button[aria-pressed=true]{background:var(--warn);color:#1b1500}
+.cam .flash{position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:14px;text-align:center;font-weight:700;pointer-events:none;animation:flash 1.8s ease-out forwards}
+.cam .flash b{font-size:88px;line-height:1}
+.cam .flash span{font-size:clamp(22px,6.5vw,30px);line-height:1.15;overflow-wrap:anywhere;max-width:100%}
+.cam .flash.ok{background:rgba(43,212,111,.93);color:var(--onok)}
+.cam .flash.dup{background:rgba(255,210,31,.94);color:#1b1500}
+.cam .flash.bad{background:rgba(255,90,78,.94);color:#1d0403}
+@keyframes flash{0%{opacity:0}5%{opacity:1}75%{opacity:1}100%{opacity:0}}
 .card{display:flex;flex-direction:column;gap:2px;min-height:190px;padding:18px 18px;margin-bottom:12px;border-radius:22px;background:var(--panel);border:2px solid var(--line)}
 .card.ok{background:var(--ok);border-color:var(--ok);color:var(--onok)}
 .card.dup{background:var(--warn);border-color:var(--warn);color:#1b1500}
@@ -168,13 +175,15 @@ button:focus-visible,input:focus-visible,a:focus-visible,label.btn:focus-within{
         <video id="vid" playsinline muted autoplay></video>
         <div class="frame" id="frame" hidden></div>
         <div class="ctl" id="ctl" hidden>
+          <button id="swapBtn" data-act="swap" hidden>Byt kamera</button>
           <button id="torchBtn" data-act="torch" aria-pressed="false" hidden>Ficklampa</button>
           <button data-act="pause">Pausa</button>
         </div>
         <div class="over" id="camOver">
-          <p id="camMsg">Håll deltagarens QR-kod framför kameran. Den läses automatiskt.</p>
+          <p id="camMsg">Håll koden 15–30 cm från kameran. Den läses automatiskt.</p>
           <button class="btn pri" data-act="start" id="startBtn">Starta kameran</button>
         </div>
+        <div class="flash" id="flash" aria-hidden="true" hidden><b id="flashSym"></b><span id="flashTxt"></span></div>
       </div>
       <div id="result"></div>
       <label class="btn ghost" id="shoot" for="photo">Fota koden i stället</label>
@@ -253,7 +262,9 @@ button:focus-visible,input:focus-visible,a:focus-visible,label.btn:focus-within{
       <button class="btn pri">Spara namn</button>
     </form>
     <label class="switch"><span>Ljud vid skanning</span><input type="checkbox" id="soundIn"></label>
-    <button class="btn ghost" data-act="logout" style="margin-top:10px">Logga ut från appen</button>
+    <button class="btn sec" data-act="testsound">Testa ljudet</button>
+    <p class="hint">Hör du inget? Höj volymen med knapparna på sidan av telefonen. På iPhone med iOS äldre än 17 måste även ljudlöst läge vara av.</p>
+    <button class="btn ghost" data-act="logout" style="margin-top:16px">Logga ut från appen</button>
   </div>
 </div>
 
@@ -267,7 +278,7 @@ button:focus-visible,input:focus-visible,a:focus-visible,label.btn:focus-within{
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/iife/reader/index.js" integrity="sha384-5RIOo+KHGCciHLyK41mpTcVp0C18hMI2pg8subfa+P/npp/ZgenAbs7XO2F3ssSW" crossorigin="anonymous"></script>
 <script>
 {
 const API = 'https://script.google.com/macros/s/AKfycbxxM2d41GtV5yZydZ8YACIEUxNbxem3Ysmbcq7-ddFsJaTYf1F-S9uL4y27DXGdxCbk/exec';
@@ -329,21 +340,44 @@ let toastT;
 function toast(msg, kind) { const t = $('#toast'); t.textContent = msg; t.className = 'toast show ' + (kind || ''); clearTimeout(toastT); toastT = setTimeout(() => { t.className = 'toast'; }, 3400); }
 
 /* ---------- feedback ---------- */
-let actx = null;
-function unlockAudio() { try { if (!actx) { const A = window.AudioContext || window.webkitAudioContext; if (A) actx = new A(); } if (actx && actx.state === 'suspended') actx.resume(); } catch (e) {} }
-function feedback(kind) {
-  try { if (navigator.vibrate) navigator.vibrate({ok: 120, dup: [70, 70, 70], bad: [220, 90, 220]}[kind]); } catch (e) {}
-  if (!sound || !actx) return;
+/* iPhone: webbljud tystas av ljudlöst läge om inte sidan säger att den spelar upp ljud (iOS 17+),
+   och ljudet måste låsas upp av ett tryck (touchend/click, inte pointerdown). */
+let actx = null, flashT;
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+function resumeAudio() { try { const p = actx && actx.resume(); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
+function unlockAudio() {
   try {
-    let t = actx.currentTime;
-    for (const [f, d] of {ok: [[1046, .13]], dup: [[660, .1], [660, .1]], bad: [[200, .38]]}[kind]) {
+    if (!actx) { const A = window.AudioContext || window.webkitAudioContext; if (!A) return; actx = new A(); }
+    if (actx.state !== 'running') resumeAudio();
+    const s = actx.createBufferSource(); s.buffer = actx.createBuffer(1, 1, 22050); s.connect(actx.destination); s.start(0);
+  } catch (e) {}
+}
+for (const ev of ['touchend', 'click', 'keydown']) document.addEventListener(ev, () => { if (!actx || actx.state !== 'running') unlockAudio(); }, true);
+function beep(kind) {
+  if (!actx) return;
+  try {
+    if (actx.state !== 'running') resumeAudio();
+    let t = actx.currentTime + .02;
+    for (const [f, d] of {ok: [[1046, .14]], dup: [[660, .1], [660, .1]], bad: [[200, .4]]}[kind]) {
       const o = actx.createOscillator(), g = actx.createGain();
       o.type = 'square'; o.frequency.value = f;
-      g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.2, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + d);
+      g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.3, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + d);
       o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + d + .02); t += d + .07;
     }
   } catch (e) {}
 }
+function feedback(kind) {
+  try { if (navigator.vibrate) navigator.vibrate({ok: 120, dup: [70, 70, 70], bad: [220, 90, 220]}[kind]); } catch (e) {}
+  if (sound) beep(kind);
+}
+/* Stor färgblixt över kamerabilden, där ledaren redan tittar. */
+function flash(kind, sym, text) {
+  const f = $('#flash');
+  f.className = 'flash ' + kind; $('#flashSym').textContent = sym; $('#flashTxt').textContent = text;
+  f.hidden = false; f.style.animation = 'none'; void f.offsetWidth; f.style.animation = '';
+  clearTimeout(flashT); flashT = setTimeout(() => { f.hidden = true; }, 1800);
+}
+function signal(kind, sym, text) { flash(kind, sym, text); feedback(kind); }
 
 /* ---------- server ---------- */
 async function api(action, payload, tryCode) {
@@ -383,7 +417,7 @@ async function flush() {
       pending.delete(key); savePending();
       if (r.state) applyState(r.state);
       netState = 'live'; lastOk = Date.now();
-      if (r.status === 'dup' && card && card.key === key && card.kind === 'ok') { card.kind = 'dup'; card.fresh = true; feedback('dup'); }
+      if (r.status === 'dup' && card && card.key === key && card.kind === 'ok') { card.kind = 'dup'; card.fresh = true; const p = byId.get(it.sid); signal('dup', '!', (p ? fullName(p) : '') + ' – redan incheckad av ' + ((r.checkin && r.checkin[2]) || 'annan ledare')); }
     } catch (e) {
       if (e.code === 'kod') { flushing = false; logout('Ledarkoden gäller inte längre. Logga in igen.'); return; }
       if (e.code === 'okand' || e.code === 'tillfalle') { pending.delete(key); savePending(); toast('En incheckning kunde inte sparas: tillfället eller deltagaren finns inte längre.', 'bad'); continue; }
@@ -503,26 +537,48 @@ function onCode(raw) {
   if (txt === lastCode && now - lastAt < 3000) { lastAt = now; return; }
   lastCode = txt; lastAt = now;
   const m = txt.match(/\d{15,22}/), sid = m ? m[0] : txt, p = byId.get(sid);
-  if (!p) { card = {kind: 'bad', raw: txt, fresh: true}; pushRecent(null, 'bad'); feedback('bad'); renderAll(); return; }
+  if (!p) { card = {kind: 'bad', raw: txt, fresh: true}; pushRecent(null, 'bad'); signal('bad', '✕', 'Okänd kod'); renderAll(); return; }
   const ev = activeEv();
-  if (!ev) { card = {kind: 'noev', fresh: true}; feedback('dup'); renderAll(); return; }
-  const key = keyOf(ev.id, sid);
-  if (getCheck(key)) { card = {kind: 'dup', sid, key, evName: ev.name, fresh: true}; pushRecent(p, 'dup'); feedback('dup'); renderAll(); return; }
+  if (!ev) { card = {kind: 'noev', fresh: true}; signal('dup', '!', 'Välj tillfälle först'); renderAll(); return; }
+  const key = keyOf(ev.id, sid), prev = getCheck(key);
+  if (prev) { card = {kind: 'dup', sid, key, evName: ev.name, fresh: true}; pushRecent(p, 'dup'); signal('dup', '!', fullName(p) + ' – redan incheckad av ' + (prev.leader || 'okänd')); renderAll(); return; }
   card = {kind: 'ok', sid, key, evName: ev.name, fresh: true};
-  if (checkIn(p, ev, 'QR')) { pushRecent(p, 'ok'); feedback('ok'); } else card = null;
+  if (checkIn(p, ev, 'QR')) { pushRecent(p, 'ok'); signal('ok', '✓', fullName(p)); } else card = null;
   renderAll();
 }
 
 /* ---------- camera ---------- */
+/* QR-läsare: telefonens inbyggda (Android) → ZXing (iPhone, mycket bättre än jsQR på suddiga koder) → jsQR som sista reserv. */
+const HINT = 'Håll koden 15–30 cm från kameran. Den läses automatiskt.';
 const vid = $('#vid'), cv = document.createElement('canvas'), cx = cv.getContext('2d', {willReadFrequently: true});
-let detector = null, stream = null, track = null, scanning = false, camWanted = store.get('seum.cam') === '1', torchOn = false, wake = null;
-try { if ('BarcodeDetector' in window) detector = new BarcodeDetector({formats: ['qr_code']}); } catch (e) { detector = null; }
+let detector = null, zx = null, stream = null, track = null, scanning = false, looping = false, starting = false, camWanted = store.get('seum.cam') === '1', torchOn = false, wake = null, idleStop = null, cams = [];
+let camId = store.get('seum.camid') || '';
+const ZX_OPTS = {formats: ['QRCode'], tryHarder: true, tryDenoise: true, maxNumberOfSymbols: 1};
+function loadJsQR() {
+  if (window.jsQR || document.getElementById('jsqr')) return;
+  const s = document.createElement('script');
+  s.id = 'jsqr'; s.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+  s.integrity = 'sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx'; s.crossOrigin = 'anonymous';
+  document.head.appendChild(s);
+}
+function initZx() {
+  try { Promise.resolve(window.ZXingWASM.prepareZXingModule({fireImmediately: true})).then(() => { zx = window.ZXingWASM; }, loadJsQR); }
+  catch (e) { loadJsQR(); }
+}
+if ('BarcodeDetector' in window && BarcodeDetector.getSupportedFormats) {
+  BarcodeDetector.getSupportedFormats().then(f => { if (f.includes('qr_code')) detector = new BarcodeDetector({formats: ['qr_code']}); else initZx(); }).catch(initZx);
+} else initZx();
+const decoderName = () => detector ? 'inbyggd' : zx ? 'zxing' : window.jsQR ? 'jsqr' : 'ingen';
 
 async function decode(src, sx, sy, sw, sh, out, invert) {
   const s = Math.min(1, out / Math.max(sw, sh));
   cv.width = Math.max(1, Math.round(sw * s)); cv.height = Math.max(1, Math.round(sh * s));
   cx.drawImage(src, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
-  if (detector) { try { const r = await detector.detect(cv); if (r && r[0] && r[0].rawValue) return r[0].rawValue; } catch (e) {} }
+  if (detector) { try { const r = await detector.detect(cv); if (r && r[0] && r[0].rawValue) return r[0].rawValue; } catch (e) {} return null; }
+  if (zx) {
+    try { const r = await zx.readBarcodes(cx.getImageData(0, 0, cv.width, cv.height), ZX_OPTS); const hit = r && r.find(x => x.text && x.isValid !== false); if (hit) return hit.text; } catch (e) {}
+    return null;
+  }
   if (window.jsQR) {
     const d = cx.getImageData(0, 0, cv.width, cv.height);
     const q = window.jsQR(d.data, cv.width, cv.height, {inversionAttempts: invert ? 'attemptBoth' : 'dontInvert'});
@@ -535,10 +591,23 @@ function camUi(state, msg) {
   $('#frame').hidden = !on; $('#ctl').hidden = !on; $('#camOver').hidden = on;
   $('#startBtn').hidden = state === 'starting';
   $('#startBtn').textContent = state === 'error' ? 'Försök igen' : 'Starta kameran';
-  $('#camMsg').textContent = msg || (state === 'starting' ? 'Startar kameran…' : 'Håll deltagarens QR-kod framför kameran. Den läses automatiskt.');
+  $('#camMsg').textContent = msg || (state === 'starting' ? 'Startar kameran…' : HINT);
   let torch = false; try { torch = !!(track && track.getCapabilities && track.getCapabilities().torch); } catch (e) {}
   $('#torchBtn').hidden = !(on && torch);
   $('#torchBtn').setAttribute('aria-pressed', torchOn);
+  $('#swapBtn').hidden = !(on && cams.length > 1);
+}
+const isFront = d => /front|fram|främ|user|selfie|facetime/i.test(d.label);
+async function listCams() {
+  try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.deviceId && !isFront(d)); } catch (e) { cams = []; }
+  return cams;
+}
+/* Nyare iPhone kan inte fokusera nära med vanliga linsen. Trippel-/dubbelkameran byter lins automatiskt, som kamera-appen. */
+const multiLens = list => list.find(d => /triple|trippel/i.test(d.label)) || list.find(d => /dual wide|dubbel.{0,3}vidvinkel/i.test(d.label));
+function openCam(id) {
+  const v = {width: {ideal: 1280}, height: {ideal: 720}};
+  if (id) v.deviceId = {exact: id}; else v.facingMode = {ideal: 'environment'};
+  return navigator.mediaDevices.getUserMedia({audio: false, video: v});
 }
 async function keepAwake() { try { if ('wakeLock' in navigator && !wake) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } } catch (e) { wake = null; } }
 function stopStream() {
@@ -549,31 +618,63 @@ function stopStream() {
 }
 async function startCam() {
   camWanted = true; store.set('seum.cam', '1');
-  if (stream) return;
+  clearTimeout(idleStop);
+  if (stream) { if (!scanning) { vid.play().catch(() => {}); scanning = true; camUi('on'); keepAwake(); loop(); } return; }
+  if (starting) return;
   if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { camUi('error', 'Den här webbläsaren kan inte använda kameran. Fota koden i stället eller använd Sök.'); return; }
-  camUi('starting');
+  starting = true; camUi('starting');
   let s;
-  try { s = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}, height: {ideal: 720}}}); }
-  catch (e) {
-    camWanted = false; store.set('seum.cam', '0');
+  try {
+    try { s = await openCam(camId); }
+    catch (e) { if (!camId || e.name === 'NotAllowedError') throw e; camId = ''; store.del('seum.camid'); s = await openCam(''); }
+    if (!camId) {
+      const best = multiLens(await listCams()), cur = s.getVideoTracks()[0];
+      if (best && cur && cur.label !== best.label) {
+        s.getTracks().forEach(t => t.stop());
+        try { s = await openCam(best.deviceId); camId = best.deviceId; store.set('seum.camid', camId); } catch (e) { s = await openCam(''); }
+      }
+    }
+  } catch (e) {
+    starting = false; camWanted = false; store.set('seum.cam', '0');
     camUi('error', e && e.name === 'NotAllowedError' ? 'Kameran är blockerad för sidan. Tillåt kameran i webbläsarens inställningar och försök igen, eller fota koden i stället.' : 'Kameran kunde inte startas. Fota koden i stället eller använd Sök.');
     return;
   }
+  starting = false;
   if (!camWanted || tab !== 'scan' || document.hidden) { s.getTracks().forEach(t => t.stop()); camUi('off'); return; }
   stream = s; track = s.getVideoTracks()[0]; vid.srcObject = s;
+  try { const c = track.getCapabilities ? track.getCapabilities() : {}; if (c.focusMode && c.focusMode.includes('continuous')) track.applyConstraints({advanced: [{focusMode: 'continuous'}]}).catch(() => {}); } catch (e) {}
+  listCams().then(() => { if (scanning) camUi('on'); });
   try { await vid.play(); } catch (e) {}
   scanning = true; camUi('on'); keepAwake(); loop();
 }
-function pauseCam(remember) { if (remember) { camWanted = false; store.set('seum.cam', '0'); } stopStream(); camUi('off'); }
+function pauseCam(remember) { if (remember) { camWanted = false; store.set('seum.cam', '0'); } clearTimeout(idleStop); stopStream(); camUi('off'); }
+/* Byte av flik pausar bara läsningen, så att kameran är igång direkt när man kommer tillbaka. Efter 2 minuter stängs den. */
+function suspendScan() {
+  scanning = false; clearTimeout(idleStop);
+  if (stream) idleStop = setTimeout(() => { if (tab !== 'scan') { stopStream(); camUi('off'); } }, 120000);
+}
+async function swapCam() {
+  if (cams.length < 2) await listCams();
+  if (cams.length < 2) return;
+  const lbl = track && track.label, i = cams.findIndex(d => d.deviceId === camId || (lbl && d.label === lbl)), next = cams[(i + 1) % cams.length];
+  camId = next.deviceId; store.set('seum.camid', camId);
+  stopStream(); await startCam();
+  toast('Kamera: ' + ((track && track.label) || next.label || 'nästa'));
+}
 async function loop() {
-  if (!scanning) return;
-  const w = vid.videoWidth, h = vid.videoHeight;
-  if (vid.readyState >= 2 && w && h) {
-    const side = Math.round(Math.min(w, h) * 0.8);
-    const txt = await decode(vid, (w - side) / 2, (h - side) / 2, side, side, 560, false);
-    if (txt && scanning) onCode(txt);
+  if (!scanning || looping) return;
+  looping = true;
+  while (scanning) {
+    const t0 = performance.now(), w = vid.videoWidth, h = vid.videoHeight;
+    if (vid.readyState >= 2 && w && h) {
+      let txt;
+      if (detector || zx) txt = await decode(vid, 0, 0, w, h, 1280, false);
+      else { const side = Math.round(Math.min(w, h) * 0.8); txt = await decode(vid, (w - side) / 2, (h - side) / 2, side, side, 640, false); }
+      if (txt && scanning) onCode(txt);
+    }
+    await new Promise(r => setTimeout(r, Math.max(30, 80 - (performance.now() - t0))));
   }
-  if (scanning) setTimeout(loop, 110);
+  looping = false;
 }
 async function toggleTorch() {
   if (!track) return;
@@ -670,14 +771,15 @@ function exportCsv() {
 }
 
 /* ---------- clicks ---------- */
-document.addEventListener('pointerdown', unlockAudio);
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const a = b.dataset.act;
-  if (a === 'tab') { tab = b.dataset.v; store.set('seum.tab', tab); $('#main').scrollTop = 0; if (tab === 'scan') { if (camWanted) startCam(); } else pauseCam(false); renderAll(); }
+  if (a === 'tab') { tab = b.dataset.v; store.set('seum.tab', tab); $('#main').scrollTop = 0; if (tab === 'scan') { if (camWanted) startCam(); } else suspendScan(); renderAll(); }
   else if (a === 'start') { unlockAudio(); startCam(); }
   else if (a === 'pause') pauseCam(true);
   else if (a === 'torch') toggleTorch();
+  else if (a === 'swap') swapCam();
+  else if (a === 'testsound') { unlockAudio(); beep('ok'); try { if (navigator.vibrate) navigator.vibrate(120); } catch (e) {} }
   else if (a === 'sheet') { renderSheet(); $('#sheet').hidden = false; }
   else if (a === 'close') $('#sheet').hidden = true;
   else if (a === 'me') { $('#meName').value = leader; $('#soundIn').checked = sound; $('#me').hidden = false; }
@@ -708,7 +810,7 @@ document.addEventListener('click', async e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { $('#sheet').hidden = true; $('#ask').hidden = true; $('#me').hidden = true; } });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { stopStream(); camUi('off'); }
-  else { poll(); flush(); if (tab === 'scan' && camWanted && code) startCam(); }
+  else { if (actx && actx.state !== 'running') resumeAudio(); poll(); flush(); if (tab === 'scan' && camWanted && code) startCam(); }
 });
 window.addEventListener('online', () => { poll(); flush(); });
 
@@ -721,7 +823,7 @@ if (!code || !P.length) openLogin();
 else { poll(); flush(); if (tab === 'scan' && camWanted) startCam(); api('people').then(r => { setPeople(r.people); store.set('seum.people', JSON.stringify(r.people)); renderAll(); }).catch(() => {}); }
 setInterval(poll, 3500);
 setInterval(flush, 5000);
-window.__app = {onCode};
+window.__app = {onCode, decoder: decoderName, cams: () => cams.map(d => d.label), camId: () => camId, audio: () => actx ? actx.state : 'ingen', session: () => navigator.audioSession ? navigator.audioSession.type : 'saknas'};
 }
 </script>
 </body>
